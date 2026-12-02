@@ -1,6 +1,9 @@
 package coderd
 
 import (
+	"context"
+	"database/sql"
+	"errors"
 	"net/http"
 	"net/url"
 	"strings"
@@ -9,6 +12,7 @@ import (
 	"github.com/coder/coder/v2/coderd/apikey"
 	"github.com/coder/coder/v2/coderd/database"
 	"github.com/coder/coder/v2/coderd/database/dbauthz"
+	"github.com/coder/coder/v2/coderd/database/dbtime"
 	"github.com/coder/coder/v2/coderd/httpmw"
 	"github.com/coder/coder/v2/coderd/platformauth"
 	"github.com/coder/coder/v2/codersdk"
@@ -21,9 +25,14 @@ import (
 // It must run before httpmw.PrecheckAPIKey: on success it mints a Coder session
 // and injects the cookie into the current request so the downstream API-key
 // validation authenticates it. It only acts on GET/HEAD requests to a workspace
-// app URL that carry the platform cookie and have no existing Coder session,
-// bounding session minting to roughly once per platform session. Any failure is
-// a passthrough to the normal login flow; it never rejects a request.
+// app URL that carry the platform cookie and have no usable Coder session,
+// bounding session minting to roughly once per Coder session lifetime. A Coder
+// session cookie that no longer authenticates (expired, revoked, malformed) is
+// treated exactly like a missing one: left alone it would bypass the bridge and
+// land the user on Coder's own login page even though their platform session is
+// still valid, which is what happens when a learner returns after the Coder
+// session lifetime has elapsed. Any failure is a passthrough to the normal
+// login flow; it never rejects a request.
 func (api *API) platformAuthBridgeMW(next http.Handler) http.Handler {
 	cfg := api.DeploymentValues.PlatformAuth
 	// Zero per-request overhead when the feature is off.
@@ -40,14 +49,10 @@ func (api *API) platformAuthBridgeMW(next http.Handler) http.Handler {
 	)
 
 	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
-		// Leave non-navigations and already-authenticated requests alone. GET/HEAD
-		// only avoids colliding with the CSRF middleware, which runs later and
-		// would reject a freshly set session cookie on an unsafe method.
+		// Leave non-navigations alone. GET/HEAD only avoids colliding with the
+		// CSRF middleware, which runs later and would reject a freshly set
+		// session cookie on an unsafe method.
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			next.ServeHTTP(rw, r)
-			return
-		}
-		if httpmw.APITokenFromRequest(r) != "" {
 			next.ServeHTTP(rw, r)
 			return
 		}
@@ -59,8 +64,9 @@ func (api *API) platformAuthBridgeMW(next http.Handler) http.Handler {
 		//      access-restricted screen instead of Coder's login.
 		// Sec-Fetch-Dest=document identifies a real page navigation, which
 		// excludes the SPA's XHR/asset sub-requests so we don't call the backend
-		// on every one of them. Everything else is left untouched so admins and
-		// non-browser clients still use Coder's own auth.
+		// (or look up the session key) on every one of them. Everything else is
+		// left untouched so admins and non-browser clients still use Coder's own
+		// auth.
 		wsName, isAppURL := platformauth.WorkspaceNameFromRequest(r)
 		isPageNav := r.Header.Get("Sec-Fetch-Dest") == "document"
 		if !isAppURL && !isPageNav {
@@ -69,6 +75,21 @@ func (api *API) platformAuthBridgeMW(next http.Handler) http.Handler {
 		}
 
 		ctx := r.Context()
+
+		// Already authenticated: nothing to bridge. The check is deliberately
+		// stricter than "a token is present": a browser keeps sending the Coder
+		// session cookie after the session has expired, and such a request must
+		// go through the bridge again rather than fall through to the login
+		// page.
+		if token := httpmw.APITokenFromRequest(r); token != "" {
+			if api.sessionTokenUsable(ctx, token) {
+				next.ServeHTTP(rw, r)
+				return
+			}
+			api.Logger.Debug(ctx, "platform auth bridge: request carries a stale session token, treating as unauthenticated",
+				slog.F("workspace", wsName), slog.F("path", r.URL.Path), slog.F("app_url", isAppURL))
+		}
+
 		api.Logger.Debug(ctx, "platform auth bridge: handling request",
 			slog.F("workspace", wsName), slog.F("path", r.URL.Path), slog.F("app_url", isAppURL))
 
@@ -94,6 +115,28 @@ func (api *API) platformAuthBridgeMW(next http.Handler) http.Handler {
 			slog.F("path", r.URL.Path), slog.F("app_url", isAppURL))
 		next.ServeHTTP(rw, r)
 	})
+}
+
+// sessionTokenUsable reports whether a Coder session token can still
+// authenticate a request: it is well-formed, the key exists, the secret matches
+// and the key has not expired. It has no side effects (no last-used or expiry
+// refresh); the downstream API-key middleware does that for tokens it accepts.
+// A database error other than "no such key" reports true so the request
+// proceeds unchanged and the normal validation surfaces the error.
+func (api *API) sessionTokenUsable(ctx context.Context, token string) bool {
+	keyID, keySecret, err := httpmw.SplitAPIToken(token)
+	if err != nil {
+		return false
+	}
+	//nolint:gocritic // Pre-auth lookup of the caller's own key; no actor exists yet.
+	key, err := api.Database.GetAPIKeyByID(dbauthz.AsSystemRestricted(ctx), keyID)
+	if err != nil {
+		return !errors.Is(err, sql.ErrNoRows)
+	}
+	if !apikey.ValidateHash(key.HashedSecret, keySecret) {
+		return false
+	}
+	return key.ExpiresAt.After(dbtime.Now())
 }
 
 // tryPlatformBridge validates the platform cookie for a workspace-app request
@@ -185,12 +228,41 @@ func (api *API) tryPlatformBridge(rw http.ResponseWriter, r *http.Request, clien
 		slog.F("email", email), slog.F("username", user.Username),
 		slog.F("workspace", wsName), slog.F("status", user.Status))
 
+	// The browser replaces any stale cookie of the same name with this one.
 	http.SetCookie(rw, sessionCookie)
 	// Authenticate the current request. The un-prefixed cookie name is resolved
 	// by APITokenFromRequest regardless of any __Host- prefix, which is only
-	// applied to the Set-Cookie response header.
-	r.AddCookie(&http.Cookie{Name: codersdk.SessionTokenCookie, Value: sessionCookie.Value})
+	// applied to the Set-Cookie response header. Any stale session cookie is
+	// dropped from the request first, because r.Cookie returns the first match
+	// and would otherwise keep handing the expired token to the API-key check.
+	setRequestCookie(r, codersdk.SessionTokenCookie, sessionCookie.Value)
 	return true
+}
+
+// setRequestCookie makes value the only cookie named name on the request. The
+// Cookie header is rebuilt only when a cookie of that name (or its __Host-
+// prefixed form) is already present; otherwise the new cookie is appended.
+func setRequestCookie(r *http.Request, name, value string) {
+	isTarget := func(c *http.Cookie) bool {
+		return c.Name == name || c.Name == "__Host-"+name
+	}
+	cookies := r.Cookies()
+	stale := false
+	for _, c := range cookies {
+		if isTarget(c) {
+			stale = true
+			break
+		}
+	}
+	if stale {
+		r.Header.Del("Cookie")
+		for _, c := range cookies {
+			if !isTarget(c) {
+				r.AddCookie(c)
+			}
+		}
+	}
+	r.AddCookie(&http.Cookie{Name: name, Value: value})
 }
 
 // platformLoginRedirect sends the browser to the configured platform login,
